@@ -31,7 +31,9 @@ function getGeminiClient(): GoogleGenAI {
   });
 }
 
-export function formatGeminiError(err: unknown): HandlerResult {
+const TEXT_MODEL_FALLBACK_CHAIN = ['gemini-2.5-flash', 'gemini-2.5-flash-lite'] as const;
+
+export function formatGeminiError(err: unknown, context: 'text' | 'image' = 'text'): HandlerResult {
   const raw = err instanceof Error ? err.message : String(err);
   const lower = raw.toLowerCase();
 
@@ -43,16 +45,50 @@ export function formatGeminiError(err: unknown): HandlerResult {
       status: 403,
       body: {
         error:
-          'API Key Gemini không hợp lệ hoặc thiếu quyền truy cập. Vui lòng kiểm tra lại GEMINI_API_KEY trong phần cấu hình môi trường.',
+          'API Key Gemini không hợp lệ hoặc thiếu quyền truy cập. Vui lòng kiểm tra lại GEMINI_API_KEY trong phần Settings > Secrets (hoặc Vercel Environment Variables).',
       },
     };
   }
   if (lower.includes('resource_exhausted') || lower.includes('429') || lower.includes('quota')) {
+    const retryMatch = /retry in\s+(\d+(?:\.\d+)?)s/i.exec(raw);
+    const retrySeconds = retryMatch ? Math.ceil(Number(retryMatch[1])) : null;
+    const isZeroLimit = lower.includes('limit: 0') || lower.includes('limit:0');
+
+    if (context === 'image' && isZeroLimit) {
+      return {
+        status: 429,
+        body: {
+          error:
+            'API Key miễn phí hiện có hạn mức tạo ảnh = 0 (limit: 0). Để sử dụng Studio Tạo Ảnh Poster AI, vui lòng gắn API Key đã bật thanh toán (Pay-as-you-go) trong Google AI Studio / Vercel Environment Variables.',
+        },
+      };
+    }
+
+    if (isZeroLimit) {
+      return {
+        status: 429,
+        body: {
+          error:
+            'API Key hiện tại đang bị giới hạn hạn mức (limit: 0) cho mô hình này trên gói miễn phí. Vui lòng bật Billing (Pay-as-you-go) cho dự án Google Cloud của API Key hoặc tạo API Key mới từ dự án khác.',
+        },
+      };
+    }
+
+    if (retrySeconds) {
+      return {
+        status: 429,
+        body: {
+          error: `Đã tạm chạm giới hạn tốc độ gọi API Gemini (429). Vui lòng đợi khoảng ${retrySeconds} giây rồi nhấn thử lại.`,
+          retryAfterSeconds: retrySeconds,
+        },
+      };
+    }
+
     return {
       status: 429,
       body: {
         error:
-          'Đã chạm giới hạn lượt gọi API Gemini (429 Quota). Vui lòng thử lại sau ít phút hoặc nâng cấp gói API Key.',
+          'Đã chạm giới hạn lượt gọi trong phút/ngày của API Key Gemini (429 Quota). Vui lòng đợi 30–60 giây rồi thử lại, hoặc nâng cấp gói API Key (Pay-as-you-go) trong Settings > Secrets / Vercel.',
       },
     };
   }
@@ -77,7 +113,6 @@ function extractJsonObject<T>(rawText: string | undefined): T {
   if (!trimmed) {
     throw new Error('Gemini không trả về dữ liệu JSON.');
   }
-  // Strip optional markdown code fences if present
   const cleaned = trimmed
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
@@ -133,20 +168,49 @@ function parseDataUrl(dataUrl: string): { mimeType: string; data: string } | nul
   return { mimeType, data };
 }
 
-async function runWithRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+function isQuotaError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes('429') || msg.includes('resource_exhausted') || msg.includes('quota');
+}
+
+function isTransientError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  return msg.includes('503') || msg.includes('500') || msg.includes('overloaded') || msg.includes('timeout');
+}
+
+async function runWithRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       return await fn();
     } catch (err) {
       lastError = err;
-      const msg = err instanceof Error ? err.message.toLowerCase() : '';
-      const retryable =
-        msg.includes('503') || msg.includes('500') || msg.includes('overloaded') || msg.includes('timeout');
-      if (!retryable || attempt === maxRetries) {
+      if (!isTransientError(err) || attempt === maxRetries) {
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      await new Promise((r) => setTimeout(r, 900 * (attempt + 1)));
+    }
+  }
+  throw lastError;
+}
+
+async function runWithTextModelFallback<T>(
+  runner: (model: string) => Promise<T>
+): Promise<{ result: T; modelUsed: string }> {
+  let lastError: unknown;
+  for (let i = 0; i < TEXT_MODEL_FALLBACK_CHAIN.length; i++) {
+    const model = TEXT_MODEL_FALLBACK_CHAIN[i];
+    try {
+      const result = await runWithRetry(() => runner(model), 1);
+      return { result, modelUsed: model };
+    } catch (err) {
+      lastError = err;
+      const shouldFallback = isQuotaError(err) || isTransientError(err);
+      if (!shouldFallback || i === TEXT_MODEL_FALLBACK_CHAIN.length - 1) {
+        throw err;
+      }
+      // Brief pause before falling back to alternate quota pool (gemini-2.5-flash-lite)
+      await new Promise((r) => setTimeout(r, 400));
     }
   }
   throw lastError;
@@ -162,15 +226,17 @@ export async function syncCatalogHandler(payload: unknown): Promise<HandlerResul
 
     const cleanPasted = typeof pastedContent === 'string' ? pastedContent.trim().slice(0, 60_000) : '';
     let collectedText = '';
-    let syncMethod = 'google_search_grounding';
+    let syncMethod = 'url_fetch';
     const groundingSources: Array<{ title: string; uri: string }> = [];
 
     if (cleanPasted.length >= 20) {
+      // Single-call fast path: user pasted HTML/Text directly
       collectedText = stripHtmlToText(cleanPasted).slice(0, 35_000);
       syncMethod = 'pasted_content';
     } else {
       const safeUrl = validateAllowedSyncUrl(sourceUrl);
 
+      // Step 1: Direct SSRF-safe fetch of the official LUNA website (uses 0 Gemini quota!)
       let fetchedSnippet = '';
       try {
         const controller = new AbortController();
@@ -189,20 +255,24 @@ export async function syncCatalogHandler(payload: unknown): Promise<HandlerResul
           fetchedSnippet = stripHtmlToText(html).slice(0, 18_000);
         }
       } catch {
-        // Fallback cleanly to Gemini Grounding
+        // SPA or network timeout — fall back to Search Grounding below
       }
 
-      try {
-        const researchPrompt = `Hãy tìm kiếm và đọc thông tin thực tế từ website ${safeUrl.toString()} của thương hiệu ${LUNA_BRAND.name} (địa chỉ: ${LUNA_BRAND.address}, hotline: ${LUNA_BRAND.hotline}).
-${fetchedSnippet ? `Nội dung HTML thô đọc được từ trang:\n"""\n${fetchedSnippet}\n"""\n` : ''}
-Hãy liệt kê đầy đủ và chi tiết tất cả các dịch vụ Làm Nail (sơn gel, đắp bột, nail art, chăm sóc móng tay/chân...), dịch vụ Làm Tóc (cắt tạo kiểu, uốn/nhuộm, phục hồi keratin, gội đầu dưỡng sinh...), và Sản phẩm làm đẹp (dưỡng tóc, tinh dầu, kem dưỡng, chăm sóc móng...) cùng mức giá và chương trình ưu đãi nếu có trên trang web. Trả lời chi tiết bằng tiếng Việt.`;
-
-        const groundedResp = await runWithRetry(() =>
+      // If direct HTML fetch already yielded rich page text (>= 220 chars), skip extra grounding call to save 50%+ API quota!
+      if (fetchedSnippet.length >= 220) {
+        collectedText = fetchedSnippet;
+        groundingSources.push({ title: 'LUNA NAIL and HAIR Official Website', uri: safeUrl.toString() });
+        syncMethod = 'url_fetch';
+      } else {
+        // Single Search Grounding call (with model fallback to avoid 429)
+        const { result: groundedResp } = await runWithTextModelFallback((model) =>
           ai.models.generateContent({
-            model: 'gemini-2.5-flash',
-            contents: researchPrompt,
+            model,
+            contents: `Tìm kiếm và liệt kê toàn bộ dịch vụ Làm Nail, Làm Tóc, Sản phẩm làm đẹp, mức giá và ưu đãi từ website ${safeUrl.toString()} của ${LUNA_BRAND.name} (${LUNA_BRAND.address}, hotline ${LUNA_BRAND.hotline}). ${
+              fetchedSnippet ? `Nội dung trang:\n${fetchedSnippet}` : ''
+            }`,
             config: {
-              tools: [{ googleSearch: {} }, { urlContext: {} }],
+              tools: [{ googleSearch: {} }],
             },
           })
         );
@@ -218,32 +288,8 @@ Hãy liệt kê đầy đủ và chi tiết tất cả các dịch vụ Làm Nai
             });
           }
         }
-        if (fetchedSnippet && groundingSources.length === 0) {
+        if (groundingSources.length === 0) {
           groundingSources.push({ title: 'LUNA NAIL and HAIR Official Website', uri: safeUrl.toString() });
-        }
-        syncMethod = groundingSources.length > 0 ? 'google_search_grounding' : 'url_fetch';
-      } catch {
-        const searchResp = await runWithRetry(() =>
-          ai.models.generateContent({
-            model: 'gemini-2.5-flash',
-            contents: `Tìm và trích xuất toàn bộ danh mục dịch vụ Làm Nail, Làm Tóc và Sản phẩm làm đẹp cùng bảng giá, ưu đãi từ website ${safeUrl.toString()} (${LUNA_BRAND.name} tại Vinhomes Ocean Park 1). ${
-              fetchedSnippet ? `Dữ liệu trang:\n${fetchedSnippet}` : ''
-            }`,
-            config: {
-              tools: [{ googleSearch: {} }],
-            },
-          })
-        );
-        collectedText = searchResp.text?.trim() || fetchedSnippet;
-        const chunks = searchResp.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-        for (const chunk of chunks) {
-          const uri = chunk.web?.uri;
-          if (uri && /^https?:\/\//i.test(uri)) {
-            groundingSources.push({
-              title: chunk.web?.title || uri,
-              uri,
-            });
-          }
         }
         syncMethod = 'google_search_grounding';
       }
@@ -265,9 +311,9 @@ Yêu cầu:
 - Nếu nguồn dữ liệu có giá cụ thể, giữ nguyên giá chính xác; nếu không ghi giá cụ thể, ghi định dạng tham khảo hợp lý như "Từ 250.000đ" hoặc "Liên hệ tư vấn".
 - Mỗi mục gồm: name (tên dịch vụ/sản phẩm tiếng Việt tinh tế), category ("nail" | "hair" | "product"), price (mức giá ngắn gọn), promo (ưu đãi hiện hành nếu có, hoặc chuỗi rỗng), description (mô tả ngắn 1-2 câu làm nổi bật giá trị thẩm mỹ/kỹ thuật).`;
 
-    const structuredResp = await runWithRetry(() =>
+    const { result: structuredResp, modelUsed } = await runWithTextModelFallback((model) =>
       ai.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model,
         contents: structPrompt,
         config: {
           responseMimeType: 'application/json',
@@ -329,10 +375,11 @@ Yêu cầu:
         items,
         sources: groundingSources.slice(0, 6),
         syncMethod,
+        modelUsed,
       },
     };
   } catch (err) {
-    return formatGeminiError(err);
+    return formatGeminiError(err, 'text');
   }
 }
 
@@ -437,9 +484,9 @@ HÃY XUẤT ĐỒNG THỜI BỘ NỘI DUNG QUẢNG CÁO ĐA KÊNH THEO ĐÚNG JS
     }
     parts.push({ text: promptText });
 
-    const response = await runWithRetry(() =>
+    const { result: response, modelUsed } = await runWithTextModelFallback((model) =>
       ai.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model,
         contents: { parts },
         config: {
           responseMimeType: 'application/json',
@@ -522,11 +569,11 @@ HÃY XUẤT ĐỒNG THỜI BỘ NỘI DUNG QUẢNG CÁO ĐA KÊNH THEO ĐÚNG JS
       body: {
         campaign,
         generatedAt: new Date().toISOString(),
-        modelUsed: 'gemini-2.5-flash',
+        modelUsed,
       },
     };
   } catch (err) {
-    return formatGeminiError(err);
+    return formatGeminiError(err, 'text');
   }
 }
 
@@ -621,7 +668,7 @@ export async function generatePosterHandler(payload: unknown): Promise<HandlerRe
         }
       }
     } catch (flashImgErr) {
-      if (!parsedRef) {
+      if (!parsedRef && preferredModel !== 'imagen-3.0-generate-002') {
         const imagenRatio = safeRatio === '4:5' ? '3:4' : safeRatio;
         const imgRes = await runWithRetry(() =>
           ai.models.generateImages({
@@ -664,6 +711,6 @@ export async function generatePosterHandler(payload: unknown): Promise<HandlerRe
       },
     };
   } catch (err) {
-    return formatGeminiError(err);
+    return formatGeminiError(err, 'image');
   }
 }
