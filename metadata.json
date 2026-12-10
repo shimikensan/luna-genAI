@@ -1,0 +1,6 @@
+{
+  "name": "LUNA AI Marketing & Video Studio",
+  "description": "Studio tạo chiến dịch quảng cáo đa kênh, kịch bản video ngắn chuẩn Vbee, poster AI và mã QR dành riêng cho LUNA NAIL and HAIR tại Vinhomes Ocean Park 1.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
