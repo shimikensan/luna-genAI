@@ -124,6 +124,27 @@ export default function App() {
     }
   };
 
+  const safeParseApiResponse = async <T,>(res: Response): Promise<T & { error?: string }> => {
+    const rawText = await res.text();
+    try {
+      return JSON.parse(rawText) as T & { error?: string };
+    } catch {
+      if (res.status === 404) {
+        throw new Error(
+          'Không tìm thấy đường dẫn API máy chủ (404). Nếu bạn vừa triển khai lên Vercel, hãy đảm bảo thư mục /api và biến GEMINI_API_KEY đã được deploy cùng dự án.'
+        );
+      }
+      if (res.status === 504) {
+        throw new Error(
+          'Máy chủ xử lý quá thời gian cho phép (504 Timeout). Vui lòng thử lại với ít dịch vụ hơn hoặc ảnh kích thước nhỏ hơn.'
+        );
+      }
+      throw new Error(
+        `Máy chủ trả về phản hồi không đúng định dạng JSON (HTTP ${res.status}). Vui lòng kiểm tra cấu hình máy chủ và biến GEMINI_API_KEY.`
+      );
+    }
+  };
+
   // Module A: Sync from luna-spa-five.vercel.app or pasted HTML/Text
   const handleSyncWeb = async (pastedContent?: string) => {
     setErrorMessage(null);
@@ -138,12 +159,11 @@ export default function App() {
         }),
       });
 
-      const data = (await res.json()) as {
+      const data = await safeParseApiResponse<{
         summary?: string;
         items?: Array<Omit<CatalogItem, 'images'>>;
         sources?: GroundingSource[];
-        error?: string;
-      };
+      }>(res);
 
       if (!res.ok) {
         throw new Error(data.error || 'Không thể đồng bộ dữ liệu từ website.');
@@ -200,12 +220,11 @@ export default function App() {
         }),
       });
 
-      const data = (await res.json()) as {
+      const data = await safeParseApiResponse<{
         campaign?: CampaignResult;
         generatedAt?: string;
         modelUsed?: string;
-        error?: string;
-      };
+      }>(res);
 
       if (!res.ok || !data.campaign) {
         throw new Error(data.error || 'Không thể tạo nội dung chiến dịch.');
@@ -246,11 +265,10 @@ export default function App() {
         body: JSON.stringify(options),
       });
 
-      const data = (await res.json()) as {
+      const data = await safeParseApiResponse<{
         imageDataUrl?: string;
         modelUsed?: string;
-        error?: string;
-      };
+      }>(res);
 
       if (!res.ok || !data.imageDataUrl) {
         throw new Error(data.error || 'Không thể tạo ảnh Poster AI.');
